@@ -2119,7 +2119,7 @@ mod tests {
     #[test]
     fn request_meta_keeps_the_callers_entries() {
         let mut params = json!({ "_meta": { "progressToken": 3 } });
-        inject_request_meta(&mut params, &json!({ "sampling": {} }));
+        inject_request_meta(&mut params, &json!({ "elicitation": {} }));
         let meta = &params["_meta"];
         assert_eq!(meta["progressToken"], 3);
         assert_eq!(
@@ -2132,7 +2132,7 @@ mod tests {
         );
         assert_eq!(
             meta["io.modelcontextprotocol/clientCapabilities"],
-            json!({ "sampling": {} })
+            json!({ "elicitation": {} })
         );
     }
 
@@ -2448,7 +2448,7 @@ mod tests {
                 "next\n{STDIO_DISCOVER_REPLY}\
                  next\n\
                  printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":1,\"progress\":1}}}}'\n\
-                 printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"sampling/createMessage\",\"params\":{{}}}}'\n\
+                 printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"elicitation/create\",\"params\":{{}}}}'\n\
                  next\n\
                  printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"content\":[],\"isError\":false}}}}'\n"
             ),
@@ -2599,7 +2599,7 @@ mod tests {
 
     fn capabilities_opts(url: String) -> UpstreamConnectOptions {
         let mut o = opts(url, true);
-        o.client_capabilities = json!({ "sampling": {} });
+        o.client_capabilities = json!({ "elicitation": {} });
         o
     }
 
@@ -2649,7 +2649,7 @@ mod tests {
         assert_eq!(discover.body["params"]["protocolVersion"], "2026-07-28");
         assert_eq!(
             discover.body["params"]["capabilities"],
-            json!({ "sampling": {} })
+            json!({ "elicitation": {} })
         );
         assert_eq!(header(discover, "mcp-method"), Some("server/discover"));
 
@@ -2667,7 +2667,7 @@ mod tests {
             );
             assert_eq!(
                 meta["io.modelcontextprotocol/clientCapabilities"],
-                json!({ "sampling": {} })
+                json!({ "elicitation": {} })
             );
         }
         assert_eq!(header(call, "mcp-method"), Some("tools/call"));
@@ -2905,7 +2905,7 @@ mod tests {
             let frames = [
                 json!({ "jsonrpc": "2.0", "method": "notifications/progress",
                         "params": { "progressToken": token, "progress": 1, "total": 2 } }),
-                json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "roots/list", "params": {} }),
+                json!({ "jsonrpc": "2.0", "id": "srv-1", "method": "elicitation/create", "params": {} }),
                 json!({ "jsonrpc": "2.0", "id": id,
                         "result": { "content": [{ "type": "text", "text": token }], "isError": false } }),
             ];
