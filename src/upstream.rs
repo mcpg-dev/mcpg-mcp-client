@@ -171,6 +171,25 @@ fn routing_headers(
     headers
 }
 
+/// The W3C trace-context and baggage headers of a request whose
+/// `params._meta` carries the SEP-414 `traceparent` / `tracestate` /
+/// `baggage` keys, so HTTP-level tracing
+/// between the gateway and the upstream joins the same trace. A value that
+/// is not a valid header value is left out.
+fn trace_headers(params: &Value) -> Vec<(String, String)> {
+    let Some(meta) = params.get("_meta") else {
+        return Vec::new();
+    };
+    ["traceparent", "tracestate", "baggage"]
+        .into_iter()
+        .filter_map(|key| {
+            let value = meta.get(key)?.as_str()?;
+            reqwest::header::HeaderValue::from_str(value).ok()?;
+            Some((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 /// Failure modes of an upstream MCP call.
 #[derive(Debug)]
 pub enum UpstreamError {
@@ -277,6 +296,17 @@ impl UpstreamError {
             Self::Http {
                 error: Some(error), ..
             } => Some(error.code),
+            _ => None,
+        }
+    }
+
+    /// The `message` of that JSON-RPC error.
+    pub fn jsonrpc_message(&self) -> Option<&str> {
+        match self {
+            Self::JsonRpc { message, .. } => Some(message),
+            Self::Http {
+                error: Some(error), ..
+            } => Some(&error.message),
             _ => None,
         }
     }
@@ -528,9 +558,10 @@ pub trait McpUpstream: Send + Sync {
     ) -> Result<Value, UpstreamError>;
 
     /// [`Self::call_tool_with`] that ends when `cancelled` resolves first:
-    /// the call stops being awaited, and the upstream gets
-    /// `notifications/cancelled` naming the call's request id once the
-    /// request went out. `Ok(None)` is a cancelled call. This default only
+    /// the call stops being awaited, and the upstream hears of it the way
+    /// its transport cancels a request once the request went out: Streamable
+    /// HTTP closes the response stream, stdio sends `notifications/cancelled`
+    /// naming the call's request id. `Ok(None)` is a cancelled call. This default only
     /// stops waiting; a transport that knows the request id overrides it.
     async fn call_tool_cancellable(
         &self,
@@ -729,7 +760,8 @@ impl StreamableHttpUpstream {
     ) -> Result<Value, UpstreamError> {
         let mut params = params.unwrap_or_else(|| json!({}));
         inject_request_meta(&mut params, &self.opts.client_capabilities);
-        let headers = routing_headers(method, &params, input_schema);
+        let mut headers = routing_headers(method, &params, input_schema);
+        headers.extend(trace_headers(&params));
         let body = JsonRpcRequest::call(id, method, params);
         let resp = self.send_post(&self.client, &body, &headers).await?;
         let parsed = if is_event_stream(&resp) {
@@ -877,40 +909,6 @@ impl StreamableHttpUpstream {
             });
         }
         Ok(resp)
-    }
-
-    /// Send `notifications/cancelled` for request `id` on a task of its
-    /// own: the notification has no answer, and the caller does not wait
-    /// on this upstream any more. Delivery is best effort; an upstream that
-    /// never hears it finishes the request and its answer goes unread.
-    fn notify_cancelled(&self, id: u64) {
-        let body = cancelled_notification(id, &self.opts.client_capabilities);
-        let headers = routing_headers(METHOD_NOTIFICATION_CANCELLED, &body["params"], None);
-        let req = match self.build_post(&self.client, &body, &headers) {
-            Ok(req) => req,
-            Err(e) => {
-                tracing::debug!(error = %e, request_id = id, "cannot build notifications/cancelled");
-                return;
-            }
-        };
-        let url = self.opts.url.clone();
-        tokio::spawn(async move {
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {}
-                Ok(resp) => tracing::debug!(
-                    status = resp.status().as_u16(),
-                    url = %url,
-                    request_id = id,
-                    "the upstream refused notifications/cancelled"
-                ),
-                Err(e) => tracing::debug!(
-                    error = %e,
-                    url = %url,
-                    request_id = id,
-                    "notifications/cancelled did not reach the upstream"
-                ),
-            }
-        });
     }
 
     /// A POST of `body` on `client` with every header the wire needs,
@@ -1389,12 +1387,11 @@ impl McpUpstream for StreamableHttpUpstream {
             Some(options.params(name, arguments)),
             options.input_schema,
         );
+        // Streamable HTTP cancels a request by closing its response stream:
+        // dropping `call` closes it, and no `notifications/cancelled` is sent.
         tokio::select! {
             biased;
-            () = cancelled => {
-                self.notify_cancelled(id);
-                Ok(None)
-            }
+            () = cancelled => Ok(None),
             answer = call => answer.map(Some),
         }
     }
@@ -3181,6 +3178,20 @@ mod tests {
         calls: Mutex<Vec<Value>>,
         /// Every `notifications/cancelled`, whole.
         cancels: Mutex<Vec<Value>>,
+        /// How many held `tools/call` requests the client closed.
+        closed: std::sync::atomic::AtomicUsize,
+    }
+
+    /// Counts a held request as closed when the server drops its handler,
+    /// which it does once the client closes the connection.
+    struct ClosedOnDrop(Arc<HeldCalls>);
+
+    impl Drop for ClosedOnDrop {
+        fn drop(&mut self) {
+            self.0
+                .closed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// A mock upstream that holds every `tools/call` open and records it,
@@ -3196,6 +3207,7 @@ mod tests {
                     match body["method"].as_str() {
                         Some("tools/call") => {
                             seen.calls.lock().unwrap().push(body["id"].clone());
+                            let _closed = ClosedOnDrop(Arc::clone(&seen));
                             std::future::pending::<Response>().await
                         }
                         Some(METHOD_NOTIFICATION_CANCELLED) => {
@@ -3221,10 +3233,11 @@ mod tests {
         panic!("not observed within five seconds");
     }
 
-    /// A cancel while the call runs ends the wait at once, and the upstream
-    /// hears which request is no longer wanted.
+    /// A cancel while the call runs ends the wait at once and closes the
+    /// request's response stream, which is how Streamable HTTP cancels; no
+    /// `notifications/cancelled` is sent.
     #[tokio::test]
-    async fn a_cancelled_http_call_stops_and_tells_the_upstream() {
+    async fn a_cancelled_http_call_stops_and_closes_its_stream() {
         let (url, seen) = spawn_holding_mock().await;
         let upstream = StreamableHttpUpstream::connect(opts(url, true))
             .await
@@ -3240,20 +3253,19 @@ mod tests {
             }),
         );
         let cancel_once_called = async {
-            let call_id = eventually(|| seen.calls.lock().unwrap().first().cloned()).await;
+            eventually(|| seen.calls.lock().unwrap().first().cloned()).await;
             let _ = cancel.send(());
-            call_id
         };
-        let (answer, call_id) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(call, cancel_once_called)
         })
         .await
         .expect("the cancel ends the call");
         assert!(matches!(answer, Ok(None)), "{answer:?}");
-        let notice = eventually(|| seen.cancels.lock().unwrap().first().cloned()).await;
-        assert_eq!(notice["params"]["requestId"], call_id);
-        assert_eq!(notice["params"]["reason"], CANCELLED_REASON);
-        assert!(notice.get("id").is_none(), "a notification has no id");
+        eventually(|| (seen.closed.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(()))
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(seen.cancels.lock().unwrap().is_empty());
     }
 
     /// A cancel that comes before the call sends neither the call nor a

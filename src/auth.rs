@@ -301,34 +301,211 @@ pub async fn discover_oauth_traced(
     server_url: &str,
     policy: DiscoveryPolicy,
 ) -> (Vec<DiscoveryStep>, Result<DiscoveredOauth, String>) {
+    discover_oauth_traced_with(server_url, None, policy).await
+}
+
+/// [`discover_oauth_traced`] for a caller that already holds the
+/// `resource_metadata` URL of a `WWW-Authenticate` challenge from
+/// `server_url`: that document is read in place of the well-known ones
+/// (RFC 9728 §5.1).
+pub async fn discover_oauth_traced_with(
+    server_url: &str,
+    resource_metadata: Option<&str>,
+    policy: DiscoveryPolicy,
+) -> (Vec<DiscoveryStep>, Result<DiscoveredOauth, String>) {
     let mut steps = Vec::new();
-    let result = walk(server_url, policy, &mut steps).await;
+    let result = walk(server_url, resource_metadata, policy, &mut steps).await;
     (steps, result)
+}
+
+/// The protected-resource metadata of `server_url`, from the first source
+/// that has it, in the order the MCP authorization spec gives: the
+/// `resource_metadata` URL of a challenge, the path-aware well-known URL,
+/// the root well-known URL. When neither well-known URL serves a document,
+/// one unauthenticated request to `server_url` looks for a challenge that
+/// names one.
+///
+/// RFC 9728 §3.3: the document's `resource` must be identical to the
+/// identifier its URL was derived from (the server URL, or for the root
+/// document the server's origin), otherwise a compromised host could claim
+/// to protect someone else's resource and steer audience-bound tokens to
+/// it. A document that fails the check is refused, not skipped.
+async fn protected_resource_metadata(
+    server_url: &str,
+    resource_metadata: Option<&str>,
+    policy: DiscoveryPolicy,
+    steps: &mut Vec<DiscoveryStep>,
+) -> Result<ProtectedResourceMetadata, String> {
+    let checked = |rm: ProtectedResourceMetadata, accepted: &[&str]| {
+        if accepted.contains(&rm.resource.as_str()) {
+            Ok(rm)
+        } else {
+            Err(format!(
+                "protected-resource metadata resource {:?} does not match server url {:?}",
+                rm.resource, server_url
+            ))
+        }
+    };
+    if let Some(url) = resource_metadata {
+        let rm = record(
+            steps,
+            "protected-resource-metadata",
+            url,
+            fetch_json(url, policy).await,
+        )?;
+        return checked(rm, &[server_url]);
+    }
+    let path_url = well_known_url(server_url, "oauth-protected-resource")?;
+    let mut last_error = match record(
+        steps,
+        "protected-resource-metadata",
+        &path_url,
+        fetch_json(&path_url, policy).await,
+    ) {
+        Ok(rm) => return checked(rm, &[server_url]),
+        Err(e) => e,
+    };
+    let origin = origin_of(server_url)?;
+    let root_url = format!("{origin}/.well-known/oauth-protected-resource");
+    if root_url != path_url {
+        match record(
+            steps,
+            "protected-resource-metadata",
+            &root_url,
+            fetch_json(&root_url, policy).await,
+        ) {
+            Ok(rm) => return checked(rm, &[server_url, origin.as_str()]),
+            Err(e) => last_error = e,
+        }
+    }
+    if let Some(url) = challenged_resource_metadata(server_url, policy, steps).await {
+        let rm = record(
+            steps,
+            "protected-resource-metadata",
+            &url,
+            fetch_json(&url, policy).await,
+        )?;
+        return checked(rm, &[server_url]);
+    }
+    Err(last_error)
+}
+
+/// The `resource_metadata` URL of the `WWW-Authenticate` challenge
+/// `server_url` answers one unauthenticated `server/discover` with, when it
+/// answers 401 with one.
+async fn challenged_resource_metadata(
+    server_url: &str,
+    policy: DiscoveryPolicy,
+    steps: &mut Vec<DiscoveryStep>,
+) -> Option<String> {
+    let outcome = probe_challenge(server_url, policy).await;
+    record(steps, "resource-metadata-challenge", server_url, outcome).ok()
+}
+
+/// One unauthenticated `server/discover` to `server_url` and the
+/// `resource_metadata` of the 401 challenge it draws.
+async fn probe_challenge(server_url: &str, policy: DiscoveryPolicy) -> Result<String, String> {
+    use mcpg_mcp_wire::v_2026_07_28::wire::{
+        METHOD_HEADER, PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION,
+    };
+    let client = guarded_client(server_url, policy, REQUEST_TIMEOUT).await?;
+    let resp = client
+        .post(server_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
+        .header(METHOD_HEADER, "server/discover")
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("request to {server_url} failed: {e}"))?;
+    if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Err(format!(
+            "{server_url} answered HTTP {} without a credential, not 401",
+            resp.status()
+        ));
+    }
+    resp.headers()
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(BearerChallenge::parse)
+        .find_map(|challenge| challenge.resource_metadata)
+        .ok_or_else(|| "the 401 challenge names no resource_metadata".to_owned())
+}
+
+/// The RFC 8414 / OpenID Connect Discovery URLs of `issuer`, in the order
+/// the MCP authorization spec gives: OAuth with path insertion, OpenID
+/// Connect with path insertion, then, for an issuer with a path, OpenID
+/// Connect with the path appended.
+fn authorization_server_metadata_urls(issuer: &str) -> Result<Vec<String>, String> {
+    let mut urls = vec![
+        well_known_url(issuer, "oauth-authorization-server")?,
+        well_known_url(issuer, "openid-configuration")?,
+    ];
+    let has_path = !url::Url::parse(issuer)
+        .map_err(|e| format!("invalid url {issuer:?}: {e}"))?
+        .path()
+        .trim_end_matches('/')
+        .is_empty();
+    if has_path {
+        urls.push(format!(
+            "{}/.well-known/openid-configuration",
+            issuer.trim_end_matches('/')
+        ));
+    }
+    Ok(urls)
+}
+
+/// The metadata of authorization server `issuer`, from the first discovery
+/// URL that serves a document whose `issuer` is identical to `issuer`
+/// (RFC 8414 §3.3, OpenID Connect Discovery §4.3). A document naming
+/// another issuer is not used.
+async fn authorization_server_metadata(
+    issuer: &str,
+    policy: DiscoveryPolicy,
+    steps: &mut Vec<DiscoveryStep>,
+) -> Result<AuthorizationServerMetadata, String> {
+    // A document naming another issuer explains a failed walk better than
+    // the URLs after it that serve nothing.
+    let mut mismatch = None;
+    let mut last_error = String::new();
+    for url in authorization_server_metadata_urls(issuer)? {
+        let outcome = match fetch_json::<AuthorizationServerMetadata>(&url, policy).await {
+            Ok(asm) if asm.issuer == issuer => Ok(asm),
+            Ok(asm) => {
+                let error = format!(
+                    "authorization-server metadata issuer {:?} does not match {:?}",
+                    asm.issuer, issuer
+                );
+                mismatch.get_or_insert_with(|| error.clone());
+                Err(error)
+            }
+            Err(e) => Err(e),
+        };
+        match record(steps, "authorization-server-metadata", &url, outcome) {
+            Ok(asm) => return Ok(asm),
+            Err(e) => last_error = e,
+        }
+    }
+    Err(mismatch.unwrap_or(last_error))
 }
 
 async fn walk(
     server_url: &str,
+    resource_metadata: Option<&str>,
     policy: DiscoveryPolicy,
     steps: &mut Vec<DiscoveryStep>,
 ) -> Result<DiscoveredOauth, String> {
-    let resource = server_url.trim_end_matches('/');
-    let prm_url = well_known_url(resource, "oauth-protected-resource")?;
-    let rm: ProtectedResourceMetadata = record(
-        steps,
-        "protected-resource-metadata",
-        &prm_url,
-        fetch_json(&prm_url, policy).await,
-    )?;
-    // RFC 9728 §3.3: the client MUST verify the metadata's `resource`
-    // is the identifier it derived the well-known URI from — otherwise
-    // a compromised host could claim to protect someone else's
-    // resource and steer audience-bound tokens to it.
-    if rm.resource.trim_end_matches('/') != resource {
-        return Err(format!(
-            "protected-resource metadata resource {:?} does not match server url {:?}",
-            rm.resource, server_url
-        ));
-    }
+    let rm = protected_resource_metadata(server_url, resource_metadata, policy, steps).await?;
     let authz_server = rm
         .authorization_servers
         .first()
@@ -341,24 +518,7 @@ async fn walk(
         );
     }
 
-    let asm_url = well_known_url(
-        authz_server.trim_end_matches('/'),
-        "oauth-authorization-server",
-    )?;
-    let asm: AuthorizationServerMetadata = record(
-        steps,
-        "authorization-server-metadata",
-        &asm_url,
-        fetch_json(&asm_url, policy).await,
-    )?;
-    // RFC 8414 §3.3: the returned issuer must equal the URL the
-    // metadata was derived from.
-    if asm.issuer.trim_end_matches('/') != authz_server.trim_end_matches('/') {
-        return Err(format!(
-            "authorization-server metadata issuer {:?} does not match {:?}",
-            asm.issuer, authz_server
-        ));
-    }
+    let asm = authorization_server_metadata(authz_server, policy, steps).await?;
     let token_endpoint = asm
         .token_endpoint
         .filter(|t| !t.is_empty())
@@ -412,21 +572,28 @@ fn record<T>(
 fn well_known_url(identifier: &str, segment: &str) -> Result<String, String> {
     let url =
         url::Url::parse(identifier).map_err(|e| format!("invalid url {identifier:?}: {e}"))?;
+    let origin = origin_of(identifier)?;
+    let path = url.path().trim_end_matches('/');
+    Ok(if path.is_empty() {
+        format!("{origin}/.well-known/{segment}")
+    } else {
+        format!("{origin}/.well-known/{segment}{path}")
+    })
+}
+
+/// `scheme://host[:port]` of `identifier`, with no trailing slash.
+fn origin_of(identifier: &str) -> Result<String, String> {
+    let url =
+        url::Url::parse(identifier).map_err(|e| format!("invalid url {identifier:?}: {e}"))?;
     let origin = format!(
         "{}://{}",
         url.scheme(),
         url.host_str()
             .ok_or_else(|| format!("url {identifier:?} has no host"))?
     );
-    let origin = match url.port() {
+    Ok(match url.port() {
         Some(p) => format!("{origin}:{p}"),
         None => origin,
-    };
-    let path = url.path().trim_end_matches('/');
-    Ok(if path.is_empty() {
-        format!("{origin}/.well-known/{segment}")
-    } else {
-        format!("{origin}/.well-known/{segment}{path}")
     })
 }
 
@@ -538,13 +705,13 @@ mod tests {
     /// `{base}` as its AS, and the AS metadata `asm(base)`, from one
     /// loopback listener. Returns `base`.
     async fn serve_chain(asm: fn(&str) -> serde_json::Value) -> String {
-        serve_chain_with(serde_json::json!({}), asm).await
+        serve_chain_with(|_| serde_json::json!({}), asm).await
     }
 
-    /// [`serve_chain`] with `prm_extra` members added to the protected
-    /// resource metadata.
+    /// [`serve_chain`] with `prm_extra(base)` members added to the
+    /// protected resource metadata.
     async fn serve_chain_with(
-        prm_extra: serde_json::Value,
+        prm_extra: fn(&str) -> serde_json::Value,
         asm: fn(&str) -> serde_json::Value,
     ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -553,7 +720,7 @@ mod tests {
             "resource": format!("{base}/mcp"),
             "authorization_servers": [base],
         });
-        if let serde_json::Value::Object(extra) = prm_extra {
+        if let serde_json::Value::Object(extra) = prm_extra(&base) {
             for (name, value) in extra {
                 prm[name.as_str()] = value;
             }
@@ -665,13 +832,16 @@ mod tests {
     /// against its own issuer.
     #[tokio::test]
     async fn id_jag_audience_is_the_issuer_as_the_as_states_it() {
-        let base = serve_chain(|base| {
-            serde_json::json!({
-                "issuer": format!("{base}/"),
-                "token_endpoint": format!("{base}/oauth/token"),
-                "authorization_grant_profiles_supported": [GRANT_PROFILE_ID_JAG],
-            })
-        })
+        let base = serve_chain_with(
+            |base| serde_json::json!({ "authorization_servers": [format!("{base}/")] }),
+            |base| {
+                serde_json::json!({
+                    "issuer": format!("{base}/"),
+                    "token_endpoint": format!("{base}/oauth/token"),
+                    "authorization_grant_profiles_supported": [GRANT_PROFILE_ID_JAG],
+                })
+            },
+        )
         .await;
         let d = discover_oauth(&format!("{base}/mcp"), LOOPBACK)
             .await
@@ -687,11 +857,13 @@ mod tests {
     #[tokio::test]
     async fn discovers_dpop_rar_and_client_auth_metadata() {
         let base = serve_chain_with(
-            serde_json::json!({
-                "dpop_signing_alg_values_supported": ["ES256"],
-                "dpop_bound_access_tokens_required": true,
-                "authorization_details_types_supported": ["crm_record"],
-            }),
+            |_| {
+                serde_json::json!({
+                    "dpop_signing_alg_values_supported": ["ES256"],
+                    "dpop_bound_access_tokens_required": true,
+                    "authorization_details_types_supported": ["crm_record"],
+                })
+            },
             |base| {
                 serde_json::json!({
                     "issuer": base,
@@ -823,6 +995,206 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("private"), "got: {err}");
+    }
+
+    /// A metadata document, built from the base URL it is served under.
+    type Document = fn(&str) -> serde_json::Value;
+
+    /// Serve `routes` (GET documents by path) and, when `challenge` names a
+    /// path, a `POST /mcp` that answers 401 with a challenge pointing at
+    /// it. Each document is built from the listener's base URL. Returns
+    /// the base URL.
+    async fn serve_documents(
+        routes: Vec<(&'static str, Document)>,
+        challenge: Option<&'static str>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut app = axum::Router::new();
+        for (path, doc) in routes {
+            let doc = doc(&base);
+            app = app.route(
+                path,
+                get(move || {
+                    let doc = doc.clone();
+                    async move { Json(doc) }
+                }),
+            );
+        }
+        if let Some(path) = challenge {
+            let header = format!("Bearer resource_metadata=\"{base}{path}\", scope=\"read\"");
+            app = app.route(
+                "/mcp",
+                axum::routing::post(move || {
+                    let header = header.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            [(axum::http::header::WWW_AUTHENTICATE, header)],
+                        )
+                    }
+                }),
+            );
+        }
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    fn prm_for_mcp(base: &str) -> serde_json::Value {
+        serde_json::json!({ "resource": format!("{base}/mcp"), "authorization_servers": [base] })
+    }
+
+    fn asm_at_root(base: &str) -> serde_json::Value {
+        serde_json::json!({ "issuer": base, "token_endpoint": format!("{base}/token") })
+    }
+
+    /// Without a path-aware document the root one is read.
+    #[tokio::test]
+    async fn the_root_protected_resource_metadata_is_the_fallback() {
+        let base = serve_documents(
+            vec![
+                ("/.well-known/oauth-protected-resource", prm_for_mcp),
+                ("/.well-known/oauth-authorization-server", asm_at_root),
+            ],
+            None,
+        )
+        .await;
+        let (steps, outcome) = discover_oauth_traced(&format!("{base}/mcp"), LOOPBACK).await;
+        let d = outcome.expect("discovers");
+        assert_eq!(d.token_endpoint, format!("{base}/token"));
+        let urls: Vec<&str> = steps.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls[..2],
+            [
+                format!("{base}/.well-known/oauth-protected-resource/mcp").as_str(),
+                format!("{base}/.well-known/oauth-protected-resource").as_str(),
+            ]
+        );
+    }
+
+    /// With no well-known document, one unauthenticated request finds the
+    /// `resource_metadata` of the 401 challenge.
+    #[tokio::test]
+    async fn the_401_challenge_names_the_metadata_when_no_well_known_does() {
+        let base = serve_documents(
+            vec![
+                ("/meta/prm", prm_for_mcp),
+                ("/.well-known/oauth-authorization-server", asm_at_root),
+            ],
+            Some("/meta/prm"),
+        )
+        .await;
+        let (steps, outcome) = discover_oauth_traced(&format!("{base}/mcp"), LOOPBACK).await;
+        let d = outcome.expect("discovers");
+        assert_eq!(d.resource, format!("{base}/mcp"));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.step == "resource-metadata-challenge" && s.ok),
+            "{steps:?}"
+        );
+    }
+
+    /// A challenge the caller already holds is read first.
+    #[tokio::test]
+    async fn a_known_challenge_document_is_read_in_place_of_the_well_known_ones() {
+        let base = serve_documents(
+            vec![
+                ("/meta/prm", prm_for_mcp),
+                ("/.well-known/oauth-authorization-server", asm_at_root),
+            ],
+            None,
+        )
+        .await;
+        let (steps, outcome) = discover_oauth_traced_with(
+            &format!("{base}/mcp"),
+            Some(&format!("{base}/meta/prm")),
+            LOOPBACK,
+        )
+        .await;
+        outcome.expect("discovers");
+        assert_eq!(steps[0].url, format!("{base}/meta/prm"));
+    }
+
+    /// An issuer with a path: OAuth path insertion, then OpenID Connect
+    /// path insertion, then OpenID Connect path appending.
+    #[tokio::test]
+    async fn authorization_server_metadata_falls_back_to_openid_configuration() {
+        fn prm(base: &str) -> serde_json::Value {
+            serde_json::json!({
+                "resource": format!("{base}/mcp"),
+                "authorization_servers": [format!("{base}/tenant1")],
+            })
+        }
+        fn oidc(base: &str) -> serde_json::Value {
+            serde_json::json!({
+                "issuer": format!("{base}/tenant1"),
+                "token_endpoint": format!("{base}/tenant1/token"),
+            })
+        }
+        let base = serve_documents(
+            vec![
+                ("/.well-known/oauth-protected-resource/mcp", prm),
+                ("/tenant1/.well-known/openid-configuration", oidc),
+            ],
+            None,
+        )
+        .await;
+        let (steps, outcome) = discover_oauth_traced(&format!("{base}/mcp"), LOOPBACK).await;
+        let d = outcome.expect("discovers");
+        assert_eq!(d.issuer, format!("{base}/tenant1"));
+        let tried: Vec<&str> = steps
+            .iter()
+            .filter(|s| s.step == "authorization-server-metadata")
+            .map(|s| s.url.as_str())
+            .collect();
+        assert_eq!(
+            tried,
+            [
+                format!("{base}/.well-known/oauth-authorization-server/tenant1").as_str(),
+                format!("{base}/.well-known/openid-configuration/tenant1").as_str(),
+                format!("{base}/tenant1/.well-known/openid-configuration").as_str(),
+            ]
+        );
+    }
+
+    /// `resource` and `issuer` must be identical to what the URL was
+    /// derived from; a trailing slash is a different identifier.
+    #[tokio::test]
+    async fn resource_and_issuer_are_compared_exactly() {
+        fn prm_slash(base: &str) -> serde_json::Value {
+            serde_json::json!({ "resource": format!("{base}/mcp/"), "authorization_servers": [base] })
+        }
+        let base = serve_documents(
+            vec![
+                ("/.well-known/oauth-protected-resource/mcp", prm_slash),
+                ("/.well-known/oauth-authorization-server", asm_at_root),
+            ],
+            None,
+        )
+        .await;
+        let err = discover_oauth(&format!("{base}/mcp"), LOOPBACK)
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+
+        fn asm_slash(base: &str) -> serde_json::Value {
+            serde_json::json!({ "issuer": format!("{base}/"), "token_endpoint": format!("{base}/token") })
+        }
+        let base = serve_documents(
+            vec![
+                ("/.well-known/oauth-protected-resource/mcp", prm_for_mcp),
+                ("/.well-known/oauth-authorization-server", asm_slash),
+            ],
+            None,
+        )
+        .await;
+        let err = discover_oauth(&format!("{base}/mcp"), LOOPBACK)
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
     }
 
     /// http scheme is refused under the production policy.
