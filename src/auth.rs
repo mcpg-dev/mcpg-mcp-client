@@ -20,6 +20,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use mcpg_plugin_backend_net_core::safe_dns;
+use mcpg_plugin_backend_net_core::shown::{shown_host, shown_url, shown_url_with_path};
 
 /// Per-request timeout against metadata endpoints.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -342,7 +343,8 @@ async fn protected_resource_metadata(
         } else {
             Err(format!(
                 "protected-resource metadata resource {:?} does not match server url {:?}",
-                rm.resource, server_url
+                rm.resource,
+                shown_url_with_path(server_url)
             ))
         }
     };
@@ -426,10 +428,17 @@ async fn probe_challenge(server_url: &str, policy: DiscoveryPolicy) -> Result<St
         )
         .send()
         .await
-        .map_err(|e| format!("request to {server_url} failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "request to {} failed: {}",
+                shown_url(server_url),
+                e.without_url()
+            )
+        })?;
     if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
         return Err(format!(
-            "{server_url} answered HTTP {} without a credential, not 401",
+            "{} answered HTTP {} without a credential, not 401",
+            shown_url(server_url),
             resp.status()
         ));
     }
@@ -452,7 +461,7 @@ fn authorization_server_metadata_urls(issuer: &str) -> Result<Vec<String>, Strin
         well_known_url(issuer, "openid-configuration")?,
     ];
     let has_path = !url::Url::parse(issuer)
-        .map_err(|e| format!("invalid url {issuer:?}: {e}"))?
+        .map_err(|e| format!("invalid issuer url: {e}"))?
         .path()
         .trim_end_matches('/')
         .is_empty();
@@ -512,7 +521,7 @@ async fn walk(
         .ok_or_else(|| "protected-resource metadata lists no authorization_servers".to_owned())?;
     if rm.authorization_servers.len() > 1 {
         tracing::debug!(
-            server = %server_url,
+            server = %shown_url(server_url),
             count = rm.authorization_servers.len(),
             "multiple authorization servers advertised; using the first"
         );
@@ -570,8 +579,7 @@ fn record<T>(
 /// the well-known segment is inserted between the authority and the
 /// identifier's path, so `https://h/mcp` → `https://h/.well-known/<seg>/mcp`.
 fn well_known_url(identifier: &str, segment: &str) -> Result<String, String> {
-    let url =
-        url::Url::parse(identifier).map_err(|e| format!("invalid url {identifier:?}: {e}"))?;
+    let url = url::Url::parse(identifier).map_err(|e| format!("invalid url: {e}"))?;
     let origin = origin_of(identifier)?;
     let path = url.path().trim_end_matches('/');
     Ok(if path.is_empty() {
@@ -583,13 +591,12 @@ fn well_known_url(identifier: &str, segment: &str) -> Result<String, String> {
 
 /// `scheme://host[:port]` of `identifier`, with no trailing slash.
 fn origin_of(identifier: &str) -> Result<String, String> {
-    let url =
-        url::Url::parse(identifier).map_err(|e| format!("invalid url {identifier:?}: {e}"))?;
+    let url = url::Url::parse(identifier).map_err(|e| format!("invalid url: {e}"))?;
     let origin = format!(
         "{}://{}",
         url.scheme(),
         url.host_str()
-            .ok_or_else(|| format!("url {identifier:?} has no host"))?
+            .ok_or_else(|| "the url has no host".to_owned())?
     );
     Ok(match url.port() {
         Some(p) => format!("{origin}:{p}"),
@@ -609,22 +616,27 @@ pub async fn guarded_client(
     policy: DiscoveryPolicy,
     timeout: std::time::Duration,
 ) -> Result<reqwest::Client, String> {
-    let url = url::Url::parse(url_str).map_err(|e| format!("invalid url {url_str:?}: {e}"))?;
+    let url = url::Url::parse(url_str).map_err(|e| format!("invalid url: {e}"))?;
     match url.scheme() {
         "https" => {}
         "http" if policy.allow_insecure_http => {}
-        other => return Err(format!("scheme {other:?} not permitted for {url_str:?}")),
+        other => {
+            return Err(format!(
+                "scheme {other:?} not permitted for {}",
+                shown_url(url_str)
+            ));
+        }
     }
     let host = url
         .host_str()
-        .ok_or_else(|| format!("url {url_str:?} has no host"))?
+        .ok_or_else(|| "the url has no host".to_owned())?
         .to_owned();
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| format!("url {url_str:?} has no known port"))?;
+        .ok_or_else(|| "the url has no known port".to_owned())?;
     let addrs = tokio::net::lookup_host((host.as_str(), port))
         .await
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
+        .map_err(|e| format!("DNS resolution failed for {}: {e}", shown_host(&url)))?;
     let mut chosen = None;
     for addr in addrs {
         if policy.allow_private || !safe_dns::is_private_address(&addr.ip()) {
@@ -633,7 +645,10 @@ pub async fn guarded_client(
         }
     }
     let resolved = chosen.ok_or_else(|| {
-        format!("host '{host}' resolved only to private/loopback addresses (not permitted)")
+        format!(
+            "host '{}' resolved only to private/loopback addresses (not permitted)",
+            shown_host(&url)
+        )
     })?;
     reqwest::Client::builder()
         .timeout(timeout)
@@ -659,15 +674,21 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| format!("request to {url_str} failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "request to {} failed: {}",
+                shown_url(url_str),
+                e.without_url()
+            )
+        })?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("{url_str} returned HTTP {status}"));
+        return Err(format!("{} returned HTTP {status}", shown_url(url_str)));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("body read failed: {e}"))?;
+        .map_err(|e| format!("body read failed: {}", e.without_url()))?;
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(format!("response exceeded {MAX_RESPONSE_BYTES} bytes"));
     }

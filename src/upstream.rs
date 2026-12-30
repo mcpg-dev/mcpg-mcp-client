@@ -35,6 +35,7 @@ use mcpg_mcp_wire::v_2026_07_28::extensions::events::wire as events;
 use mcpg_mcp_wire::v_2026_07_28::wire::lifecycle::METHOD_SERVER_DISCOVER;
 use mcpg_mcp_wire::v_2026_07_28::wire::{PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION};
 use mcpg_plugin_backend_net_core::safe_dns;
+use mcpg_plugin_backend_net_core::shown::{shown_host, shown_url};
 
 /// The MCP protocol version MCPG speaks as a client.
 const PROTOCOL_VERSION: &str = SUPPORTED_PROTOCOL_VERSION;
@@ -882,7 +883,11 @@ impl StreamableHttpUpstream {
     ) -> Result<reqwest::Response, UpstreamError> {
         let req = self.build_post(client, body, routing_headers)?;
         let resp = req.send().await.map_err(|e| {
-            UpstreamError::Transport(format!("request to {} failed: {e}", self.opts.url))
+            UpstreamError::Transport(format!(
+                "request to {} failed: {}",
+                shown_url(&self.opts.url),
+                e.without_url()
+            ))
         })?;
         let status = resp.status();
         if !status.is_success() {
@@ -1031,7 +1036,7 @@ impl StreamableHttpUpstream {
         .map_err(|_| {
             UpstreamError::Transport(format!(
                 "{method} to {} timed out waiting for a response",
-                self.opts.url
+                shown_url(&self.opts.url)
             ))
         })??;
         if !is_event_stream(&resp) {
@@ -1105,7 +1110,7 @@ async fn read_sse_response(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| UpstreamError::Transport(format!("reading body: {e}")))?
+        .map_err(|e| UpstreamError::Transport(format!("reading body: {}", e.without_url())))?
     {
         buf.extend_from_slice(&chunk);
         while let Some(end) = wire::sse_event_end(&buf, scanned) {
@@ -1474,7 +1479,7 @@ impl McpUpstream for StreamableHttpUpstream {
                 None => true,
                 Some(violation) => {
                     tracing::warn!(
-                        url = %self.opts.url,
+                        url = %shown_url(&self.opts.url),
                         event = %descriptor.name,
                         reason = %violation,
                         "the upstream's event type is left out: its x-mcp-header annotations break the transport's rules"
@@ -1565,7 +1570,13 @@ impl McpUpstream for StreamableHttpUpstream {
             .header(VIA_HEADER, &self.opts.gateway_via)
             .send()
             .await
-            .map_err(|e| UpstreamError::Transport(format!("server card from {url}: {e}")))?;
+            .map_err(|e| {
+                UpstreamError::Transport(format!(
+                    "server card from {}: {}",
+                    shown_url(&url),
+                    e.without_url()
+                ))
+            })?;
         if !resp.status().is_success() {
             return Ok(None);
         }
@@ -1930,8 +1941,8 @@ pub async fn connect_upstream(
 async fn build_guarded_clients(
     opts: &UpstreamConnectOptions,
 ) -> Result<(reqwest::Client, reqwest::Client), UpstreamError> {
-    let url = Url::parse(&opts.url)
-        .map_err(|e| UpstreamError::Connect(format!("invalid url '{}': {e}", opts.url)))?;
+    let url =
+        Url::parse(&opts.url).map_err(|e| UpstreamError::Connect(format!("invalid url: {e}")))?;
     let host = url
         .host_str()
         .ok_or_else(|| UpstreamError::Connect("url has no host".to_owned()))?
@@ -1942,7 +1953,12 @@ async fn build_guarded_clients(
 
     let addrs = tokio::net::lookup_host((host.as_str(), port))
         .await
-        .map_err(|e| UpstreamError::Connect(format!("DNS resolution failed for {host}: {e}")))?;
+        .map_err(|e| {
+            UpstreamError::Connect(format!(
+                "DNS resolution failed for {}: {e}",
+                shown_host(&url)
+            ))
+        })?;
     let mut chosen = None;
     for addr in addrs {
         if opts.allow_private || !safe_dns::is_private_address(&addr.ip()) {
@@ -1952,8 +1968,9 @@ async fn build_guarded_clients(
     }
     let resolved = chosen.ok_or_else(|| {
         UpstreamError::Rebinding(format!(
-            "host '{host}' resolved only to private/loopback addresses; \
-             set upstream_safety.allow_private_backends: true to permit it"
+            "host '{}' resolved only to private/loopback addresses; \
+             set upstream_safety.allow_private_backends: true to permit it",
+            shown_host(&url)
         ))
     })?;
 
@@ -1996,7 +2013,7 @@ async fn read_capped(mut resp: reqwest::Response, max: u64) -> Result<String, Up
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| UpstreamError::Transport(format!("reading body: {e}")))?
+        .map_err(|e| UpstreamError::Transport(format!("reading body: {}", e.without_url())))?
     {
         if buf.len() as u64 + chunk.len() as u64 > max {
             return Err(UpstreamError::ResponseTooLarge { limit: max });
